@@ -14,6 +14,8 @@ import com.getcapacitor.BridgeActivity;
 import java.util.List;
 
 public class MainActivity extends BridgeActivity {
+    private boolean imeAnimating = false;
+    private View imeHost;
 
     @Override
     public void onCreate(Bundle savedInstanceState) {
@@ -44,15 +46,23 @@ public class MainActivity extends BridgeActivity {
         View webView = getBridge().getWebView();
         View insetHost = webView.getParent() instanceof View ? (View) webView.getParent() : webView;
 
+        imeHost = insetHost;
         ViewCompat.setOnApplyWindowInsetsListener(insetHost, (view, insets) -> {
             int sys = insets.getInsets(WindowInsetsCompat.Type.systemBars()
                     | WindowInsetsCompat.Type.displayCutout()).bottom;
             applyBottomInset(view, sys);
+            // Insets also change without an animation (media, resume, rotation).
+            if (!imeAnimating) evalIme(insets, "__rmgImeSettle");
             return insets;
         });
 
         ViewCompat.setWindowInsetsAnimationCallback(insetHost,
             new WindowInsetsAnimationCompat.Callback(WindowInsetsAnimationCompat.Callback.DISPATCH_MODE_STOP) {
+                @Override
+                public void onPrepare(WindowInsetsAnimationCompat animation) {
+                    if ((animation.getTypeMask() & WindowInsetsCompat.Type.ime()) != 0) imeAnimating = true;
+                }
+
                 @Override
                 public WindowInsetsCompat onProgress(WindowInsetsCompat insets,
                                                      List<WindowInsetsAnimationCompat> runningAnimations) {
@@ -63,6 +73,7 @@ public class MainActivity extends BridgeActivity {
                 @Override
                 public void onEnd(WindowInsetsAnimationCompat animation) {
                     if ((animation.getTypeMask() & WindowInsetsCompat.Type.ime()) != 0) {
+                        imeAnimating = false;
                         WindowInsetsCompat root = ViewCompat.getRootWindowInsets(insetHost);
                         if (root != null) evalIme(root, "__rmgImeSettle");
                         // Страховка от артефактов растеризации после закрытия.
@@ -74,6 +85,15 @@ public class MainActivity extends BridgeActivity {
         ViewCompat.requestApplyInsets(insetHost);
     }
 
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus && imeHost != null) {
+            imeAnimating = false;
+            ViewCompat.requestApplyInsets(imeHost);
+        }
+    }
+
     private void evalIme(WindowInsetsCompat insets, String fn) {
         WebView wv = getBridge() != null ? getBridge().getWebView() : null;
         if (wv == null) return;
@@ -82,7 +102,7 @@ public class MainActivity extends BridgeActivity {
         int sys = insets.getInsets(WindowInsetsCompat.Type.systemBars()
                 | WindowInsetsCompat.Type.displayCutout()).bottom;
         // CSS px (иначе док уезжал на плотность экрана). Асинхронно — кадр не блокируется.
-        wv.evaluateJavascript("window." + fn + "&&window." + fn + "("
+        wv.evaluateJavascript("window.__rmgLastIme=[" + (ime / density) + "," + (sys / density) + "];window." + fn + "&&window." + fn + "("
                 + (ime / density) + "," + (sys / density) + ")", null);
     }
 

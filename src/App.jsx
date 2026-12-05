@@ -11,6 +11,14 @@ import { AppUpdateHost } from "./app-update.jsx";
 import { checkForAppUpdate, hasAndroidUpdates } from "./app-update-bridge.js";
 import { MotionSurface, MotionPresence } from "./surface-motion.jsx";
 import "./motion.css";
+import { installImeBridge } from "./ime-bridge.js";
+import { formatRecordingDuration, createRecordingSession } from "./recording-session.js";
+import { createAudioEngine } from "./audio-engine.js";
+import { readAudioMetadata, readAudioFileMetadata } from "./audio-metadata.js";
+import { acquireMediaBars } from "./media-bars.js";
+import { TrackArtwork } from "./track-artwork.jsx";
+import "./player-artwork.css";
+import { messageSignature } from "./message-state.js";
 
 // ── ОТЛАДКА (не убирать до стабилизации): любое не пойманное JS-падение
 // показывается ПРЯМО НА ЭКРАНЕ красным текстом вместо чёрного экрана —
@@ -1013,369 +1021,7 @@ function markHistorySeen(messages){messages.forEach(message=>markMsgSeen(message
 // ─── Global Audio Engine (singleton, survives React re-renders) ───────────────
 const AudioCtx = createContext(null);
 
-const AUDIO_ENGINE = {
-  el: null,
-  queue: [],
-  idx: -1,
-  playing: false,
-  shuffle: false,
-  repeat: "off",   // "off" | "one" | "all"
-  speed: 1,
-  posCache: {},    // { [trackId]: seconds }
-  historyStack: [], // История индексов для корректного prev() в shuffle-режиме
-  _lastMediaPosUpdate: 0,
-  listeners: new Set(),
-
-  get track(){ return this.queue[this.idx] || null; },
-
-  notify(){
-    const snap={
-      queue:[...this.queue], idx:this.idx,
-      track:this.track, playing:this.playing,
-      shuffle:this.shuffle, repeat:this.repeat, speed:this.speed,
-    };
-    try{this.listeners.forEach(fn=>{try{fn(snap);}catch(e){}});}catch(e){}
-    try{this._syncNativeMedia();}catch(e){}
-  },
-
-  _buildEl(src){
-    if(this.el){try{this.el.pause();this.el.src="";}catch(e){}}
-    const a=new Audio(src);
-    a.playbackRate=this.speed;
-    a.onended=()=>{
-      if(this.repeat==="one"){a.currentTime=0;a.play().catch(()=>{});return;}
-      const ni=this._nextIdx();
-      if(ni!==-1){this.jumpTo(ni);}else{this.playing=false;this.notify();}
-    };
-    this.el=a;
-    return a;
-  },
-
-  _nextIdx(){
-    if(!this.queue.length)return -1;
-    if(this.shuffle){
-      const cands=this.queue.map((_,i)=>i).filter(i=>i!==this.idx);
-      if(!cands.length)return this.repeat==="all"?this.idx:-1;
-      return cands[Math.floor(Math.random()*cands.length)];
-    }
-    if(this.idx<this.queue.length-1)return this.idx+1;
-    return this.repeat==="all"?0:-1;
-  },
-
-  _prevIdx(){
-    if(!this.queue.length)return -1;
-    if(this.shuffle){
-      // В shuffle-режиме возвращаемся к предыдущему прослушанному треку из historyStack
-      if(this.historyStack.length>0){
-        return this.historyStack[this.historyStack.length-1];
-      }
-      return -1;
-    }
-    if(this.idx>0)return this.idx-1;
-    return this.repeat==="all"?this.queue.length-1:-1;
-  },
-
-  _savePos(){
-    // БАГ-ФИКС «позиция утекает на другой трек»: между сменой this.idx (сразу)
-    // и созданием нового <audio> (асинхронно, после резолва кэша) this.track
-    // указывал на НОВЫЙ трек, а this.el — на СТАРЫЙ: _savePos в этом окне
-    // записывал позицию старой песни (30с) под id новой — новая песня
-    // стартовала с 30с. Лечение: элемент хранит id СВОЕГО трека, позиция
-    // сохраняется ТОЛЬКО под него — спаривание невозможно разъехать.
-    const tid=this.el?._rmgTrackId;
-    if(tid)this.posCache[tid]=this.el.currentTime;
-    try{localStorage.setItem("rmg_audio_positions_v2",JSON.stringify(this.posCache));}catch(e){}
-  },
-
-  jumpTo(i,fromPrev=false,skipSave=false){
-    if(!skipSave)this._savePos();
-    // Сохраняем текущий индекс в историю (только при движении вперёд, не при prev)
-    if(!fromPrev&&this.idx!==-1&&this.idx!==i){
-      this.historyStack.push(this.idx);
-      if(this.historyStack.length>50)this.historyStack.shift(); // Ограничиваем размер
-    }
-    this.idx=i;
-    const t=this.track;
-    if(!t){this.playing=false;this.notify();return;}
-    this.notify(); // сразу показываем трек в мини-плеере, не ждём резолва src
-    this._startTrack(t);
-  },
-
-  // ── Локально-первое воспроизведение ──────────────────────────────────────
-  // Трек резолвится через медиа-кэш (SQLite+диск): если файл скачан — играем
-  // локально МГНОВЕННО и без сети (офлайн работает). Если нет — играем по
-  // сетевому URL как раньше, а В ФОНЕ докачиваем файл в кэш, чтобы следующий
-  // запуск был локальным. Следующий трек очереди префетчится заранее.
-  _trackSrc:new Map(), // trackId → резолвнутый src
-  async _resolveTrackSrc(t){
-    if(!t)return "";
-    const key=t.id||t.src||"";
-    if(this._trackSrc.has(key))return this._trackSrc.get(key);
-    let out=absMediaUrl(t.src)||"";
-    try{
-      if(t.chatId&&t.id&&t.src){
-        const cached=await getCachedMediaSrc(t.chatId,t.id);
-        if(cached){
-          out=cached;
-          this._trackSrc.set(key,out);
-          return out;
-        }
-        // Фоновая докачка в кэш (НЕ ждём — играем по сети сейчас, локально в следующий раз)
-        ensureMediaDownloaded(t.chatId,t.id,t.src,"audio",t.mime||"",t.bytes||0).catch(()=>{});
-      }
-    }catch(e){}
-    return out;
-  },
-  _prefetchNext(){
-    try{
-      const ni=this._nextIdx();
-      if(ni===-1)return;
-      const t=this.queue[ni];
-      if(t?.chatId&&t?.id&&t?.src)ensureMediaDownloaded(t.chatId,t.id,t.src,"audio",t.mime||"",t.bytes||0).catch(()=>{});
-    }catch(e){}
-  },
-  async _startTrack(t){
-    const src=await this._resolveTrackSrc(t);
-    if(this.track!==t)return; // пока резолвили — уже ушли на другой трек
-    const a=this._buildEl(src);
-    a._rmgTrackId=t.id; // элемент знает свой трек (см. _savePos)
-    const pos=this.posCache[t.id]||0;
-    if(pos>2)a.currentTime=pos;
-    // Локальный файл мог пропасть (очистка диска) — падаем на сетевой URL
-    a.onerror=()=>{
-      const key=t.id||t.src||"";
-      if(this._trackSrc.get(key)===src){
-        this._trackSrc.delete(key);
-        if(this.track===t&&!String(t.src||"").startsWith("http")){
-          const r=this._buildEl(absMediaUrl(t.src)||"");
-          r.play().then(()=>{this.playing=true;this._updateMediaSession();this.notify();}).catch(()=>{});
-        }
-      }
-    };
-    a.play().then(()=>{this.playing=true;this._updateMediaSession();this.notify();this._prefetchNext();}).catch(()=>{this.playing=false;this.notify();});
-    this.notify();
-  },
-
-  playTrack(track){
-    // If already in queue, jump to it
-    const ex=this.queue.findIndex(t=>t.id===track.id);
-    if(ex!==-1){this.jumpTo(ex);return;}
-    // Сохраняем позицию СТАРОГО трека здесь, ДО того как queue изменится —
-    // иначе jumpTo() ниже посчитает this.track уже по новому (вставленному)
-    // треку, а this.el всё ещё содержит старую позицию, и она ошибочно
-    // запишется под id нового трека — из-за этого новый трек стартовал
-    // с той же секунды, на которой остановился предыдущий.
-    this._savePos();
-    // Insert new track at current position, shift old
-    if(this.idx===-1){
-      this.queue=[track];
-      this.idx=0;
-    }else{
-      this.queue.splice(this.idx,0,track);
-    }
-    this.jumpTo(this.idx,false,true); // skipSave — уже сохранили выше корректно
-    this._persist();
-  },
-
-  // Заменяет всю очередь списком треков (например, все аудио из текущего чата)
-  // и сразу переходит на выбранный трек по его id.
-  playTrackList(tracks,trackId){
-    // Аналогично playTrack: сохраняем позицию ДО подмены очереди, и просим
-    // jumpTo не сохранять повторно (после подмены this.track указывал бы
-    // не на тот трек).
-    this._savePos();
-    this.queue=tracks;
-    this.historyStack=[]; // новая очередь — старая история переходов больше не актуальна
-    const i=Math.max(0,tracks.findIndex(t=>t.id===trackId));
-    this.jumpTo(i,false,true);
-    this._persist();
-  },
-
-  addToQueue(track){
-    if(this.queue.findIndex(t=>t.id===track.id)!==-1)return;
-    this.queue.push(track);
-    if(this.idx===-1){this.jumpTo(0);}
-    this.notify();
-    this._persist();
-  },
-
-  play(){
-    if(!this.el||!this.track)return;
-    this.el.play().then(()=>{this.playing=true;this._updateMediaSession();this.notify();}).catch(()=>{});
-  },
-
-  pause(){
-    if(!this.el)return;
-    this.el.pause();
-    this.playing=false;
-    this._updateMediaSession();
-    this.notify();
-  },
-
-  next(){const ni=this._nextIdx();if(ni!==-1)this.jumpTo(ni);},
-  prev(){
-    if(this.el&&this.el.currentTime>3){this.el.currentTime=0;return;}
-    if(this.shuffle&&this.historyStack.length>0){
-      const pi=this.historyStack.pop();
-      this.jumpTo(pi,true);
-      return;
-    }
-    const pi=this._prevIdx();if(pi!==-1)this.jumpTo(pi,true);
-  },
-
-  seek(ratio){if(!this.el||!this.el.duration)return;this.el.currentTime=ratio*this.el.duration;this._updateMediaSessionPosition(true);this._syncNativeMedia();},
-  seekTo(sec){if(!this.el)return;this.el.currentTime=sec;this._updateMediaSessionPosition(true);this._syncNativeMedia();},
-
-  setSpeed(s){
-    this.speed=s;
-    if(this.el)this.el.playbackRate=s;
-    this._updateMediaSessionPosition(true);
-    this._syncNativeMedia();
-    this.notify();this._persist();
-  },
-
-  setRepeat(m){this.repeat=m;this.notify();this._persist();},
-  setShuffle(v){this.shuffle=v;this.notify();this._persist();},
-
-  removeFromQueue(i){
-    this._savePos();
-    this.queue.splice(i,1);
-    if(i<this.idx)this.idx--;
-    else if(i===this.idx){
-      if(!this.queue.length){this.stop();return;}
-      if(this.idx>=this.queue.length)this.idx=this.queue.length-1;
-      this.jumpTo(this.idx);
-    }
-    this.notify();this._persist();
-  },
-
-  reorderQueue(from,to){
-    if(from===to||from<0||to<0||from>=this.queue.length||to>=this.queue.length)return;
-    const item=this.queue.splice(from,1)[0];
-    this.queue.splice(to,0,item);
-    // Adjust current index
-    if(this.idx===from){this.idx=to;}
-    else if(from<this.idx&&to>=this.idx){this.idx--;}
-    else if(from>this.idx&&to<=this.idx){this.idx++;}
-    this.notify();this._persist();
-  },
-
-  stop(){
-    this._savePos();
-    if(this.el){try{this.el.pause();this.el.src="";}catch(e){}this.el=null;}
-    this.playing=false;this.idx=-1;this.queue=[];this.historyStack=[];
-    try{this._syncNativeMedia();}catch(e){} // трека нет → NativeMedia.clear()
-    this.notify();this._persist();
-  },
-
-  _updateMediaSession(){
-    if(!("mediaSession" in navigator))return;
-    const t=this.track;if(!t)return;
-    try{
-      navigator.mediaSession.metadata=new MediaMetadata({
-        title:t.name||"Audio",
-        artist:t.author||t.chatName||"RedMrxGram",
-        album:t.ext||"",
-        artwork:t.coverUrl?[{src:t.coverUrl,sizes:"512x512",type:"image/png"}]:[]
-      });
-      navigator.mediaSession.playbackState=this.playing?"playing":"paused";
-      navigator.mediaSession.setActionHandler("play",()=>this.play());
-      navigator.mediaSession.setActionHandler("pause",()=>this.pause());
-      navigator.mediaSession.setActionHandler("previoustrack",()=>this.prev());
-      navigator.mediaSession.setActionHandler("nexttrack",()=>this.next());
-      navigator.mediaSession.setActionHandler("seekto",({seekTime})=>this.seekTo(seekTime));
-      navigator.mediaSession.setActionHandler("seekbackward",()=>this.seekTo(Math.max(0,(this.el?.currentTime||0)-10)));
-      navigator.mediaSession.setActionHandler("seekforward",()=>this.seekTo(Math.min(this.el?.duration||0,(this.el?.currentTime||0)+10)));
-      navigator.mediaSession.setActionHandler("stop",()=>this.pause());
-      this._updateMediaSessionPosition(true);
-    }catch(e){}
-  },
-
-  _updateMediaSessionPosition(force=false){
-    if(!("mediaSession" in navigator)||!navigator.mediaSession?.setPositionState)return;
-    const el=this.el;
-    if(!el||!isFinite(el.duration)||el.duration<=0)return;
-    const now=Date.now();
-    if(!force&&now-this._lastMediaPosUpdate<900)return;
-    this._lastMediaPosUpdate=now;
-    try{
-      navigator.mediaSession.setPositionState({
-        duration:el.duration,
-        playbackRate:this.speed||1,
-        position:Math.max(0,Math.min(el.duration,el.currentTime||0)),
-      });
-      navigator.mediaSession.playbackState=this.playing?"playing":"paused";
-    }catch(e){}
-  },
-
-  // ── Нативный медиа-плагин (Android): плеер в шторке уведомлений ───────────
-  // Нативная часть — только зеркало состояния (MediaStyle-нотификация +
-  // MediaSession); звук играет <audio> в WebView. Нажатия кнопок приходят
-  // событием "mediaCommand" и выполняются здесь, в AUDIO_ENGINE.
-  // Синхронизируем ТОЛЬКО смены состояния (трек/play/pause/seek/speed/stop),
-  // НЕ каждый кадр: на Android 13+ seekbar экстраполирует позицию сам из
-  // PlaybackState (position + playbackRate), на 10–12 позиция в шторке
-  // статична по ограничению ОС.
-  _nativeMediaReady:false,
-  _initNativeMedia(){
-    if(this._nativeMediaReady)return;
-    if(!Capacitor.isNativePlatform())return;
-    this._nativeMediaReady=true;
-    try{
-      NativeMedia.addListener("mediaCommand",(e)=>{
-        const cmd=e?.command||"";
-        const el=this.el;
-        if(cmd==="play")this.play();
-        else if(cmd==="pause")this.pause();
-        else if(cmd==="next")this.next();
-        else if(cmd==="prev")this.prev();
-        else if(cmd==="rew"&&el)this.seekTo(Math.max(0,(el.currentTime||0)-10));
-        else if(cmd==="ffw"&&el)this.seekTo(Math.min(el.duration||0,(el.currentTime||0)+10));
-        else if(cmd==="seek"&&el&&typeof e?.position==="number")this.seekTo(e.position);
-        else if(cmd==="close")this.stop();
-      });
-    }catch(e){}
-  },
-  _syncNativeMedia(){
-    if(!Capacitor.isNativePlatform())return;
-    const t=this.track;
-    if(!t){NativeMedia.clear().catch(()=>{});return;}
-    this._initNativeMedia();
-    NativeMedia.update({
-      title:t.name||"Audio",
-      author:t.author||t.chatName||"MrX",
-      playing:!!this.playing,
-      duration:this.el?.duration||0,
-      position:this.el?.currentTime||0,
-      speed:this.speed||1,
-    }).catch(()=>{});
-  },
-
-  _persist(){
-    try{
-      localStorage.setItem("rmg_audio_queue",JSON.stringify(this.queue));
-      localStorage.setItem("rmg_audio_idx",String(this.idx));
-      localStorage.setItem("rmg_audio_settings",JSON.stringify({shuffle:this.shuffle,repeat:this.repeat,speed:this.speed}));
-    }catch(e){}
-  },
-
-  restore(){
-    try{
-      const q=JSON.parse(localStorage.getItem("rmg_audio_queue")||"[]");
-      const i=parseInt(localStorage.getItem("rmg_audio_idx")||"-1");
-      const s=JSON.parse(localStorage.getItem("rmg_audio_settings")||"{}");
-      // Ключ версионирован (_v2): старые записи писались багованной логикой
-      // (позиция одного трека утекала под id другого при переключении) и
-      // не заслуживают доверия. Просто игнорируем старый ключ — новый
-      // пишется только корректной логикой из этой версии.
-      const pos=JSON.parse(localStorage.getItem("rmg_audio_positions_v2")||"{}");
-      this.queue=q;this.idx=i;
-      this.shuffle=s.shuffle||false;this.repeat=s.repeat||"off";this.speed=s.speed||1;
-      this.posCache=pos;
-      try{localStorage.removeItem("rmg_audio_positions");}catch(e){}
-    }catch(e){}
-  },
-};
+const AUDIO_ENGINE=createAudioEngine({absMediaUrl,getCachedMediaSrc,ensureMediaDownloaded,Capacitor,NativeMedia,readAudioMetadata});
 try{AUDIO_ENGINE.restore();}catch(e){}
 
 // AudioCtxProvider — wraps entire app, syncs React state with AUDIO_ENGINE
@@ -1417,34 +1063,41 @@ function AudioCtxProvider({children}){
 
   // Подписываемся на события audio-элемента чтобы запускать/останавливать RAF
   useEffect(()=>{
+    let attached=null;
     const handlePlay=()=>startRAF();
     const handlePause=()=>{cancelAnimationFrame(rafRef.current);rafRef.current=null;};
-    // Слушаем нотификации от AUDIO_ENGINE чтобы подписаться на новый el
+    const syncTime=()=>{
+      if(!attached||attached._rmgTrackId!==AUDIO_ENGINE.track?.id)return;
+      const duration=Number.isFinite(attached.duration)?attached.duration:0;
+      const currentTime=attached.currentTime||0;
+      setState(prev=>({...prev,currentTime,duration,progress:duration?currentTime/duration:0}));
+    };
+    const detach=()=>{
+      if(!attached)return;
+      attached.removeEventListener("play",handlePlay);
+      for(const name of ["pause","ended"])attached.removeEventListener(name,handlePause);
+      for(const name of ["loadedmetadata","durationchange","seeked"])attached.removeEventListener(name,syncTime);
+      attached=null;
+    };
     const fn=snap=>{
-      setState(prev=>({
-        ...prev,...snap,
-        showMini:snap.track?true:(prev.showMini&&(snap.queue?.length||0)>0),
+      setState(prev=>({...prev,...snap,
+        ...(prev.track?.id!==snap.track?.id?{currentTime:0,duration:0,progress:0}:{}),
+        showMini:!!snap.track,
       }));
-      // Перезапускаем RAF если начали играть
-      const el=AUDIO_ENGINE.el;
-      if(el&&snap.playing){
-        el.removeEventListener("play",handlePlay);
-        el.removeEventListener("pause",handlePause);
-        el.removeEventListener("ended",handlePause);
-        el.addEventListener("play",handlePlay);
-        el.addEventListener("pause",handlePause);
-        el.addEventListener("ended",handlePause);
-        if(!el.paused)startRAF();
-      }else if(!snap.playing){
-        cancelAnimationFrame(rafRef.current);
-        rafRef.current=null;
+      const el=AUDIO_ENGINE.el?._rmgTrackId===snap.track?.id?AUDIO_ENGINE.el:null;
+      if(el!==attached){
+        detach();attached=el;
+        if(el){
+          el.addEventListener("play",handlePlay);
+          for(const name of ["pause","ended"])el.addEventListener(name,handlePause);
+          for(const name of ["loadedmetadata","durationchange","seeked"])el.addEventListener(name,syncTime);
+          syncTime();
+        }
       }
+      if(el&&snap.playing&&!el.paused)startRAF();else handlePause();
     };
     AUDIO_ENGINE.listeners.add(fn);
-    return()=>{
-      AUDIO_ENGINE.listeners.delete(fn);
-      cancelAnimationFrame(rafRef.current);
-    };
+    return()=>{AUDIO_ENGINE.listeners.delete(fn);detach();handlePause();};
   },[startRAF]);
 
   // Анимация появления/закрытия мини-плеера. Живёт здесь, в единственном
@@ -1859,14 +1512,13 @@ function AudioBubble({msg,fromMe,audioMsgs,chatId}){
   // подставляем его вместо сетевого URL.
   const buildTrackFrom=(m)=>({
     id:m.id||(m.fileUrl||m.audioUrl||m.fileData||m.audioData||""),
-    // src для очереди берём REMOTE (fileUrl) — движок сам подставит локальный
-    // кэш через _resolveTrackSrc, если файл скачан; blob/локальный src текущего
-    // msg даём только ему (cachedSrc) для мгновенного старта.
-    src:(m.id===msg.id&&cachedSrc)?cachedSrc:absMediaUrl(m.fileUrl||m.audioUrl||m.fileData||m.audioData||""),
-    name:(m.fileName||"Аудио").replace(/\.(mp3|m4a|flac|wav|aac|ogg|wma|opus|aiff|ape)$/i,""),
+    // Keep the original URL; the engine resolves its local copy by chatId/id.
+    src:absMediaUrl(m.fileUrl||m.audioUrl||m.fileData||m.audioData||""),
+    name:(m.title||m.fileName||"Аудио").replace(/\.(mp3|m4a|flac|wav|aac|ogg|wma|opus|aiff|ape)$/i,""),
     ext:(m.fileName||"").split(".").pop()?.toUpperCase()||"MP3",
     size:m.fileSize?fmtSize(m.fileSize):"",
-    chatName:"",author:m.author||"",
+    chatName:"",author:m.artist||m.author||"",
+    sampleRate:m.sampleRate,bitrate:m.bitrate,bitsPerSample:m.bitsPerSample,lossless:m.lossless,
     coverUrl:m.coverUrl||"", // обложка трека (бот присылает) — для плеера
     // Для локально-первого воспроизведения (офлайн-кэш media.js)
     chatId:chatId,
@@ -2367,90 +2019,8 @@ async function prefetchChat(chatId){
 // (высота = dockH + текущая высота клавиатуры) держит последнее
 // сообщение над панелью; клэмп scrollTop — без чтения scrollHeight.
 // В settle перестройки НЕТ вообще: все значения уже финальные.
-let _imeR={dock:null,list:null,spacer:null,near:null,onSettle:null};
-let _imePad=0,_imeNear=null,_imeDockH=0,_emojiInset=0,_emojiReserve=0,_composerInset=-1,_composerSpacer=-1;
-let _emojiCanReserve=false;
-
-function applyComposerInset(near){
-  if(!_imeR.dock)return;
-  const inset=Math.round(Math.max(_imePad,_emojiInset));
-  if(inset!==_composerInset){
-    _composerInset=inset;
-    _imeR.dock.style.transform=inset?`translate3d(0,${-inset}px,0)`:"";
-  }
-  const reserved=_emojiCanReserve?Math.max(inset,Math.ceil(_emojiReserve)):inset;
-  const height=Math.round(_imeDockH+reserved);
-  const spacerChanged=height!==_composerSpacer;
-  if(_imeR.spacer&&spacerChanged){
-    _composerSpacer=height;
-    _imeR.spacer.style.height=height+"px";
-  }
-  if(near&&_imeR.list&&(spacerChanged||_emojiReserve)){
-    const list=_imeR.list;
-    list.scrollTop=list.scrollHeight-list.clientHeight-(reserved-inset);
-  }
-}
-
-window.rmgSetEmojiInset=(dock,height,reserve=0)=>{
-  if(!dock||dock!==_imeR.dock)return;
-  const near=_imeR.near?.();
-  if(_imeR.list&&Boolean(reserve)!==Boolean(_emojiReserve)){
-    const list=_imeR.list;
-    // Long threads reserve the space once. A short thread uses the live inset
-    // so its auto margin keeps the last message just above the composer.
-    _emojiCanReserve=!!reserve&&list.scrollHeight-list.clientHeight>Math.max(0,_composerInset);
-    list.style.overflowAnchor=reserve?"none":"";
-  }
-  _emojiInset=height;
-  _emojiReserve=reserve;
-  applyComposerInset(near);
-};
-window.__rmgImeMoving=false; // true, пока длится IME-анимация (см. onScroll)
-window.__rmgImeHasDock=()=>!!_imeR.dock; // нативный слой спрашивает, кому вести IME
-window.__rmgImeFrame=(h,sys)=>{
-  const pad=Math.max(0,(h||0)-(sys||0));
-  window.__rmgStickerImeInset?.(pad);
-  window.__rmgImeMoving=true;
-  window.__rmgImeH=h||0; // высота клавиатуры в CSS-px — модалки с инпутами читают её
-  if(!_imeR.dock)return;
-  // «У низа?» и высоту дока захватываем ОДИН раз за анимацию.
-  if(_imeNear===null){
-    _imeNear=!!(_imeR.near&&_imeR.near());
-    _imeDockH=_imeR.dock.offsetHeight||0;
-  }
-  _imePad=pad;
-  applyComposerInset(_imeNear);
-};
-window.__rmgImeSettle=(h,sys)=>{
-  const pad=Math.max(0,(h||0)-(sys||0));
-  window.__rmgStickerImeInset?.(pad);
-  window.__rmgImeMoving=false;
-  window.__rmgImeH=h||0;
-  if(_imeR.dock){
-    _imeDockH=_imeR.dock.offsetHeight||0;
-    _imePad=pad;
-    applyComposerInset(_imeNear);
-  }
-  _imeNear=null;
-  if(_imeR.onSettle)_imeR.onSettle();
-};
-window.__rmgImeLayout=()=>{
-  if(!_imeR.dock)return;
-  _imeDockH=_imeR.dock.offsetHeight||0;
-  applyComposerInset(_imeR.near?.());
-};
-window.rmgRegisterImeDock=(cfg)=>{
-  if(_imeR.list&&_emojiReserve)_imeR.list.style.overflowAnchor="";
-  _imeR={dock:cfg?.dock||null,list:cfg?.list||null,spacer:cfg?.spacer||null,near:cfg?.near||null,onSettle:cfg?.onSettle||null};
-  _imePad=0;_imeNear=null;_imeDockH=0;_emojiInset=0;_emojiReserve=0;_composerInset=-1;_composerSpacer=-1;
-  _emojiCanReserve=false;
-  window.__rmgImeMoving=false;
-  if(_imeR.dock)_imeR.dock.style.transform="";
-  if(_imeR.dock&&_imeR.spacer){
-    _imeDockH=_imeR.dock.offsetHeight||0;
-    _imeR.spacer.style.height=_imeDockH+"px";
-  }
-};
+const imeBridge=installImeBridge(window);
+const applyComposerInset=near=>imeBridge.applyComposerInset(near);
 
 // Ссылки из Android и сообщений ждут входа в аккаунт.
 let _deeplinkQueue=[];
@@ -3030,38 +2600,9 @@ function VideoFullscreen({ src, fileName, videoRef: _ignored, playing: _p, setPl
     //    избегает двойного срабатывания и гонок при размонтировании.
     _videoFullscreenClose = onClose;
 
-    // ── Скрываем статусбар и навбар Android ──────────────────────────────
-    // Стратегия: 1) Browser Fullscreen API — самый надёжный путь к полному
-    // immersive-режиму в Android WebView (Chromium поддерживает),
-    // 2) Capacitor StatusBar.hide() как страховка,
-    // 3) NavigationBar плагин если он установлен.
-    const hideSystemBars = async () => {
-      // 1) Browser Fullscreen API
-      try {
-        const el = containerRef.current;
-        if (el) {
-          if (el.requestFullscreen) await el.requestFullscreen().catch(() => {});
-          else if (el.webkitRequestFullscreen) el.webkitRequestFullscreen();
-          else if (el.msRequestFullscreen) el.msRequestFullscreen();
-        }
-      } catch(e) {}
-      // 2) Capacitor StatusBar + NavigationBar
-      try {
-        if (window?.Capacitor?.isNativePlatform?.()) {
-          const { StatusBar } = await import("@capacitor/status-bar").catch(() => ({}));
-          if (StatusBar) {
-            try { await StatusBar.hide(); } catch(e) {}
-            // Дополнительно: пусть webview перекрывает зону статус-бара
-            try { await StatusBar.setOverlaysWebView({ overlay: true }); } catch(e) {}
-          }
-          try {
-            const nbPlugin = window.Capacitor?.Plugins?.NavigationBar;
-            if (nbPlugin?.hide) await nbPlugin.hide();
-          } catch(e) {}
-        }
-      } catch(e) {}
-    };
-    hideSystemBars();
+    const bars=acquireMediaBars(false);
+    // Keep native WebView layout flags stable while media is fullscreen.
+    if(!Capacitor.isNativePlatform())containerRef.current?.requestFullscreen?.().catch(()=>{});
 
     return () => {
       cancelAnimationFrame(rafRef.current);
@@ -3080,19 +2621,7 @@ function VideoFullscreen({ src, fileName, videoRef: _ignored, playing: _p, setPl
           if (document.fullscreenElement) await document.exitFullscreen?.().catch(() => {});
           else if (document.webkitFullscreenElement) document.webkitExitFullscreen?.();
         } catch(e) {}
-        try {
-          if (window?.Capacitor?.isNativePlatform?.()) {
-            const { StatusBar } = await import("@capacitor/status-bar").catch(() => ({}));
-            if (StatusBar) {
-              try { await StatusBar.setOverlaysWebView({ overlay: false }); } catch(e) {}
-              try { await StatusBar.show(); } catch(e) {}
-            }
-            try {
-              const nbPlugin = window.Capacitor?.Plugins?.NavigationBar;
-              if (nbPlugin?.show) await nbPlugin.show();
-            } catch(e) {}
-          }
-        } catch(e) {}
+        bars.release();
       })();
     };
   }, []);
@@ -5792,36 +5321,13 @@ function Lightbox({src,fileName,fileType,originRect,onClose}){
   const [phase,setPhase]=useState("enter");
   const [controlsVisible,setControlsVisible]=useState(true);
   const closingRef=useRef(false);
+  const closeTimerRef=useRef(null);
   const onCloseRef=useRef(onClose);
   useEffect(()=>{onCloseRef.current=onClose;},[onClose]);
 
-  // ── Системные бары через Capacitor (необязательные) ──────────────────────
-  // Динамический импорт пакета — если плагина нет (web-сборка), просто no-op.
-  // NavigationBar — отдельный community-плагин, поэтому через Capacitor.Plugins.
-  const hidePhoneBars=async()=>{
-    try{
-      if(window?.Capacitor?.isNativePlatform?.()){
-        const{StatusBar}=await import("@capacitor/status-bar").catch(()=>({}));
-        if(StatusBar){try{await StatusBar.hide();}catch(e){}}
-        try{
-          const nbPlugin=window.Capacitor?.Plugins?.NavigationBar;
-          if(nbPlugin?.hide)await nbPlugin.hide();
-        }catch(e){}
-      }
-    }catch(e){}
-  };
-  const showPhoneBars=async()=>{
-    try{
-      if(window?.Capacitor?.isNativePlatform?.()){
-        const{StatusBar}=await import("@capacitor/status-bar").catch(()=>({}));
-        if(StatusBar){try{await StatusBar.show();}catch(e){}}
-        try{
-          const nbPlugin=window.Capacitor?.Plugins?.NavigationBar;
-          if(nbPlugin?.show)await nbPlugin.show();
-        }catch(e){}
-      }
-    }catch(e){}
-  };
+  const barsRef=useRef(null);
+  const showPhoneBars=()=>barsRef.current?.setVisible(true);
+  const hidePhoneBars=()=>barsRef.current?.setVisible(false);
 
   // Анимированное закрытие. Стабильная ссылка (useCallback с пустыми deps),
   // потому что внутри используем только refs и стабильные сеттеры — стейл-клоужер
@@ -5835,26 +5341,16 @@ function Lightbox({src,fileName,fileType,originRect,onClose}){
     // был с нормальным статус-баром и не было «прыжка» вёрстки.
     showPhoneBars();
     // 320мс — длительность transform-перехода (см. transition ниже).
-    setTimeout(()=>{onCloseRef.current?.();},320);
+    closeTimerRef.current=setTimeout(()=>{onCloseRef.current?.();},320);
   // eslint-disable-next-line react-hooks/exhaustive-deps
   },[]);
 
-  // ── Mount: регистрируем _lightboxClose, включаем оверлей WebView, стартуем
+  // ── Mount: регистрируем _lightboxClose и стартуем
   //    «enter → in» через два RAF (первый кадр должен успеть отрендериться
   //    с originTransform, иначе transition не сработает).
   useEffect(()=>{
     _lightboxClose=animatedClose;
-
-    // Включаем overlay, чтобы изображение уезжало под статус-бар. На unmount
-    // вернём как было.
-    (async()=>{
-      try{
-        if(window?.Capacitor?.isNativePlatform?.()){
-          const{StatusBar}=await import("@capacitor/status-bar").catch(()=>({}));
-          if(StatusBar){try{await StatusBar.setOverlaysWebView({overlay:true});}catch(e){}}
-        }
-      }catch(e){}
-    })();
+    barsRef.current=acquireMediaBars(true);
 
     let raf2=0;
     const raf1=requestAnimationFrame(()=>{
@@ -5864,24 +5360,10 @@ function Lightbox({src,fileName,fileType,originRect,onClose}){
     return()=>{
       cancelAnimationFrame(raf1);
       if(raf2)cancelAnimationFrame(raf2);
+      clearTimeout(closeTimerRef.current);
       if(_lightboxClose===animatedClose)_lightboxClose=null;
 
-      // Восстанавливаем нормальный layout WebView и системные бары.
-      (async()=>{
-        try{
-          if(window?.Capacitor?.isNativePlatform?.()){
-            const{StatusBar}=await import("@capacitor/status-bar").catch(()=>({}));
-            if(StatusBar){
-              try{await StatusBar.setOverlaysWebView({overlay:false});}catch(e){}
-              try{await StatusBar.show();}catch(e){}
-            }
-            try{
-              const nbPlugin=window.Capacitor?.Plugins?.NavigationBar;
-              if(nbPlugin?.show)await nbPlugin.show();
-            }catch(e){}
-          }
-        }catch(e){}
-      })();
+      barsRef.current?.release();barsRef.current=null;
     };
   },[animatedClose]);
 
@@ -7736,96 +7218,6 @@ function QueueList({queue,idx,playing,accent,accent2,surface2,text,text2,border,
 }
 
 // ─── Full Audio Player Screen ────────────────────────────────────────────────
-// ─── RGB-волна (артворк полноэкранного плеера, canvas ~45 fps) ───────────────
-// Процедурная волна, НЕ настоящий FFT: createMediaElementSource маршрутизирует
-// звук через AudioContext и при сбое CORS/автоплей-политики в WebView молча
-// глушит трек — недопустимо. Вместо этого слойные синусоиды с RGB-глоу; на
-// паузе амплитуда плавно затухает к лёгкому «дыханию». seed (id трека) задаёт
-// фазы — каждый трек выглядит по-своему. Глоу — двойной обводкой (широкая
-// полупрозрачная + тонкая яркая), т.к. shadowBlur на WebView слишком дорог
-// для 45 fps.
-function AudioWave({playing,seed,active}){
-  const canvasRef=useRef(null);
-  const stRef=useRef({amp:0.16,last:0,t:0});
-  // Цвет волны — ВСЕГДА красный (фирменный MrX), независимо от темы.
-  // Слои различаются только светлототой — глубина без радуги.
-  const hslRef=useRef({h:0,s:85,l:58});
-  useEffect(()=>{
-    const canvas=canvasRef.current;if(!canvas)return;
-    const c=canvas.getContext("2d");
-    if(!c)return;
-    let raf=null;
-    const FRAME=1000/30;
-    let sh=0;const s=seed||"";for(let i=0;i<s.length;i++)sh=(sh*31+s.charCodeAt(i))%10007;
-    let w=0,h=0,dpr=1;
-    const resize=()=>{
-      w=canvas.clientWidth;h=canvas.clientHeight;
-      dpr=Math.min(1.5,window.devicePixelRatio||1);
-      canvas.width=Math.round(w*dpr);canvas.height=Math.round(h*dpr);
-    };
-    const draw=(now)=>{
-      if(active&&!document.hidden)raf=requestAnimationFrame(draw);
-      const st=stRef.current;
-      if(raf!==null&&now-st.last<FRAME)return;
-      const dt=Math.min(0.05,(now-st.last)/1000);
-      st.last=now;
-      const target=playing?1:0.16;
-      st.amp+=(target-st.amp)*Math.min(1,dt*3.5);
-      st.t+=dt*(playing?1:0.25);
-      if(!w||!h)return;
-      c.setTransform(dpr,0,0,dpr,0,0);
-      c.clearRect(0,0,w,h);
-      const cy=h/2,t=st.t;
-      c.globalCompositeOperation="lighter"; // RGB-глоу на тёмном фоне
-      const LAYERS=5;
-      const {h:hh,s:ss,l:ll}=hslRef.current;
-      for(let L=0;L<LAYERS;L++){
-        const li=Math.max(14,Math.min(88,ll+16-L*7));
-        const col=`hsla(${hh|0},${ss}%,${li|0}%,`;
-        const amp=h*0.30*st.amp*(1-L*0.09)*(0.62+0.38*Math.sin(t*1.6+L*2.1));
-        const f1=1.5+((L*7+sh)%5)*0.4, f2=4+((L*3+sh)%7)*0.55;
-        const p1=t*(1.0+L*0.33)+sh*0.013+L, p2=t*(2.1+L*0.47)+L*3;
-        const pts=[];
-        for(let x=0;x<=w;x+=5){
-          const u=x/w,env=Math.sin(Math.PI*u)**2; // огибающая: затухание к краям
-          const y=cy
-            +Math.sin(u*f1*Math.PI*2+p1)*amp*0.62*env
-            +Math.sin(u*f2*Math.PI*2+p2)*amp*0.38*env;
-          pts.push(x,y);
-        }
-        // мягкая заливка вниз от волны
-        c.beginPath();
-        c.moveTo(pts[0],pts[1]);
-        for(let i=2;i<pts.length;i+=2)c.lineTo(pts[i],pts[i+1]);
-        c.lineTo(w,h);c.lineTo(0,h);c.closePath();
-        const grad=c.createLinearGradient(0,cy-amp,0,h);
-        grad.addColorStop(0,col+"0.16)");
-        grad.addColorStop(1,col+"0)");
-        c.fillStyle=grad;c.fill();
-        // глоу: широкая полупрозрачная обводка…
-        c.beginPath();
-        c.moveTo(pts[0],pts[1]);
-        for(let i=2;i<pts.length;i+=2)c.lineTo(pts[i],pts[i+1]);
-        c.strokeStyle=col+"0.22)";c.lineWidth=7-L*0.7;c.stroke();
-        // …и тонкая яркая поверх
-        c.strokeStyle=col+"0.95)";c.lineWidth=2.1-L*0.15;c.stroke();
-      }
-      c.globalCompositeOperation="source-over";
-    };
-    const refresh=()=>{
-      cancelAnimationFrame(raf);raf=null;
-      if(!document.hidden)draw(performance.now());
-    };
-    const observer=new ResizeObserver(()=>{resize();refresh();});
-    observer.observe(canvas);
-    document.addEventListener("visibilitychange",refresh);
-    resize();refresh();
-    return ()=>{cancelAnimationFrame(raf);observer.disconnect();
-      document.removeEventListener("visibilitychange",refresh);};
-  },[playing,seed,active]);
-  return <canvas ref={canvasRef} style={{width:"100%",height:"100%",display:"block"}}/>;
-}
-
 function AudioPlayerScreen({currentUser}){
   const {surface,surface2,border,text,text2,accent,accent2,bg}=useContext(ThemeCtx);
   const audio=useContext(AudioCtx);
@@ -7838,6 +7230,7 @@ function AudioPlayerScreen({currentUser}){
   const [pinnedId,setPinnedId]=useState(null);
   const [pinBusy,setPinBusy]=useState(false);
   const seekBarRef=useRef(null);
+  useEffect(()=>()=>{audio.setSeekDragging?.(false);},[]);
 
   const trackId=audio?.track?.id;
   useEffect(()=>{setLiked(false);setShowSpeedPopup(false);},[trackId]);
@@ -7873,6 +7266,7 @@ function AudioPlayerScreen({currentUser}){
 
   // Отслеживаем буферизацию аудиоэлемента
   useEffect(()=>{
+    setBuffered(0);
     const update=()=>{
       const el=AUDIO_ENGINE.el;
       if(!el||!el.duration)return;
@@ -7886,7 +7280,7 @@ function AudioPlayerScreen({currentUser}){
     const el=AUDIO_ENGINE.el;
     if(el){el.addEventListener("progress",update);update();}
     return()=>{if(el)el.removeEventListener("progress",update);};
-  },[trackId]);
+  },[trackId,audio?.playing]);
 
   // ── Keyboard shortcuts ────────────────────────────────────────────────────
   useEffect(()=>{
@@ -8015,20 +7409,8 @@ function AudioPlayerScreen({currentUser}){
             <QueueList queue={queue} idx={idx} playing={playing} accent={accent} accent2={accent2} surface2={surface2} text={text} text2={text2} border={border} audio={audio}/>
           </div>
         ):(<>
-        {/* Artwork: живая RGB-волна (canvas, 45 fps) вместо сплошного цвета */}
-        <div style={{display:"flex",justifyContent:"center",padding:"20px 32px 24px"}}>
-          <div style={{
-            width:"min(320px,78vw)",height:"min(320px,78vw)",
-            borderRadius:20,
-            background:"#0A0A0A",
-            display:"flex",alignItems:"center",justifyContent:"center",
-            boxShadow:"0 20px 50px rgba(0,0,0,0.5)",
-            overflow:"hidden",flexShrink:0,
-          }}>
-            {track.coverUrl
-              ?<img src={track.coverUrl} alt="" style={{width:"100%",height:"100%",objectFit:"cover",display:"block"}}/>
-              :<AudioWave playing={!!playing} active={settled} seed={track.id||track.name||"x"}/>}
-          </div>
+        <div className="mrx-player-artwork-wrap">
+          <TrackArtwork track={track} playing={playing} active={settled}/>
         </div>
 
         {/* Track info */}
@@ -8039,7 +7421,7 @@ function AudioPlayerScreen({currentUser}){
               {track.name||"Аудио"}
             </div>
             <div style={{color:text2,fontSize:13,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>
-              {track.author||track.ext||"MP3"}{track.size?" · "+track.size:""}
+              {track.artist||track.author||"Аудиозапись"}
             </div>
           </div>
           <button className="rmg-audio-btn" style={{width:34,height:34,borderRadius:8,border:"none",cursor:"pointer",background:"none",
@@ -8052,6 +7434,14 @@ function AudioPlayerScreen({currentUser}){
           </button>
         </div>
 
+        <div className="mrx-audio-quality" style={{color:text2}}>
+          <span>{track.ext||track.container||"Аудио"}</span>
+          {track.sampleRate>0&&<span>{(track.sampleRate/1000).toLocaleString("ru-RU")} кГц</span>}
+          {track.bitsPerSample>0&&<span>{track.bitsPerSample} бит</span>}
+          {track.bitrate>0&&<span>{Math.round(track.bitrate/1000)} кбит/с</span>}
+          <span>Исходный файл</span>
+        </div>
+        {audio.error&&<div role="alert" style={{padding:"0 24px 16px",color:text2,fontSize:13}}>{audio.error}</div>}
         {/* Seek bar */}
         <div style={{padding:"0 24px",marginBottom:8}}>
           <div ref={seekBarRef}
@@ -8063,7 +7453,8 @@ function AudioPlayerScreen({currentUser}){
             onMouseLeave={e=>{if(dragging)handleSeekEnd();}}
             onTouchStart={e=>{handleSeekStart(e);}}
             onTouchMove={e=>{if(dragging)handleSeek(e);}}
-            onTouchEnd={handleSeekEnd}>
+            onTouchEnd={handleSeekEnd}
+            onTouchCancel={handleSeekEnd}>
             {/* Buffered bar — реально загруженная часть трека */}
             <div style={{position:"absolute",left:0,top:0,height:"100%",
               width:(buffered*100)+"%",
@@ -8187,6 +7578,21 @@ function ChatScreen({isActive=true,chat,currentUser,profile,onBack,onViewProfile
   const oldestDocRef=useRef(null);
   const[inputText,setInputText]=useState("");
   const[hasText,setHasText]=useState(false);
+  const composingRef=useRef(false);
+  const editDraftRef=useRef("");
+  const setComposerText=(value)=>{
+    if(inputRef.current)inputRef.current.value=value;
+    setInputText(value);setHasText(value.trim().length>0);
+  };
+  const beginEdit=(message)=>{
+    if(!editMsg)editDraftRef.current=inputRef.current?.value||"";
+    setEditMsg(message);setComposerText(message.text||"");
+    inputRef.current?.focus({preventScroll:true});
+  };
+  const cancelEdit=()=>{
+    setEditMsg(null);setComposerText(editDraftRef.current);editDraftRef.current="";
+  };
+
   const[replyTo,setReplyTo]=useState(null);
   const[recording,setRecording]=useState(false);
   const[recSec,setRecSec]=useState(0);
@@ -8244,6 +7650,15 @@ function ChatScreen({isActive=true,chat,currentUser,profile,onBack,onViewProfile
     window.addEventListener("online",up);
     window.addEventListener("offline",dn);
     return()=>{window.removeEventListener("online",up);window.removeEventListener("offline",dn);};
+  },[]);
+
+  const recordingSessionRef=useRef(null);
+  if(!recordingSessionRef.current)recordingSessionRef.current=createRecordingSession(constraints=>navigator.mediaDevices.getUserMedia(constraints));
+  const cameraFlipTimerRef=useRef(null);
+  useEffect(()=>()=>{
+    recordingSessionRef.current.dispose();
+    clearInterval(timerRef.current);clearTimeout(lpVoiceRef.current);
+    clearTimeout(cameraFlipTimerRef.current);clearTimeout(circleExitTimer.current);
   },[]);
 
   const lpActiveRef=useRef(false);
@@ -8388,13 +7803,14 @@ function ChatScreen({isActive=true,chat,currentUser,profile,onBack,onViewProfile
     // Capacitor App appStateChange — на нативном Android это надёжнее, чем
     // visibilitychange (последний может не успеть отработать до заморозки).
     let capHandle = null;
+    let presenceDisposed=false;
     try{
       const CapApp = window?.Capacitor?.Plugins?.App;
       if(CapApp?.addListener){
         CapApp.addListener("appStateChange", ({isActive})=>{
           if(isActive) enterChat();
           else leaveChat();
-        }).then(h=>{capHandle=h;}).catch(()=>{});
+        }).then(h=>{if(presenceDisposed)h.remove();else capHandle=h;}).catch(()=>{});
       }
     }catch(e){}
 
@@ -8404,6 +7820,7 @@ function ChatScreen({isActive=true,chat,currentUser,profile,onBack,onViewProfile
 
     // Выходим из чата (размонтирование или смена чата)
     return()=>{
+      presenceDisposed=true;
       clearInterval(heartbeatId);
       document.removeEventListener("visibilitychange",onVisibility);
       window.removeEventListener("pagehide",onPagehide);
@@ -8538,7 +7955,7 @@ function ChatScreen({isActive=true,chat,currentUser,profile,onBack,onViewProfile
     // Устанавливается при первом открытии чата, загрузке кэша и первом onSnapshot
     if(shouldScrollBottomRef.current){
       el.style.scrollBehavior='auto';
-      if(_emojiReserve)applyComposerInset(true);
+      if(imeBridge.emojiReserve)applyComposerInset(true);
       else el.scrollTop=el.scrollHeight;
       shouldScrollBottomRef.current=false;
       isNearBottomRef.current=true;
@@ -8550,7 +7967,7 @@ function ChatScreen({isActive=true,chat,currentUser,profile,onBack,onViewProfile
 
     // Исходящее сообщение занимает конечную позицию до анимации пузыря.
     if(msgs.length>prevMsgCount.current&&isNearBottomRef.current){
-      if(_emojiReserve)applyComposerInset(true);
+      if(imeBridge.emojiReserve)applyComposerInset(true);
       else{
         const smooth=msgs.at(-1)?.uid!==currentUser.uid&&!window.__rmgImeMoving&&
           !matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -8594,7 +8011,7 @@ function ChatScreen({isActive=true,chat,currentUser,profile,onBack,onViewProfile
       if(!el)return false;
       // Пользователь уже скроллит сам (илиIME-анимация двигает список) —
       // не мешаем: наш доскролл только мешал и создавал «дёргание».
-      if(window.__rmgImeMoving||_emojiReserve)return true;
+      if(window.__rmgImeMoving||imeBridge.emojiReserve)return true;
       const dist=el.scrollHeight-el.scrollTop-el.clientHeight;
       if(dist>140)return false; // пользователь уехал вверх — не тянем назад
       el.style.scrollBehavior='auto';
@@ -8656,7 +8073,7 @@ function ChatScreen({isActive=true,chat,currentUser,profile,onBack,onViewProfile
     oldestDocRef.current=null;
     setHasOlder(true);
 
-    if(!navigator.onLine)return()=>{cancelled=true;};
+    if(!navigator.onLine)return()=>{cancelled=true;clearInterval(settle);};
 
     const q=query(collection(db,"chats",chat.id,"messages"),orderBy("createdAt","asc"),limitToLast(20));
     let unsub;
@@ -8705,7 +8122,7 @@ function ChatScreen({isActive=true,chat,currentUser,profile,onBack,onViewProfile
         // id+времени+readBy+reactions), НЕ перерендериваем и НЕ пишем SQLite.
         // Раньше каждый пульс onSnapshot при онлайне пересобирал весь массив
         // → лента мигала и дёргалась даже без единого изменения данных.
-        const sig=list.map(m=>m.id+"|"+(m.createdAt?.seconds||0)+"|"+(m.text||"")+"|"+(m.readBy?(m.readBy[currentUser.uid]?"r":""):"")+"|"+(m.reactions&&Object.keys(m.reactions).length?JSON.stringify(m.reactions):"")).join(";");
+        const sig=messageSignature(list);
         if(!isFirstLoad&&sig===msgsSigRef.current){
           shouldScrollBottomRef.current=false; // без изменений — и скролл не дёргаем
           return;
@@ -8742,14 +8159,15 @@ function ChatScreen({isActive=true,chat,currentUser,profile,onBack,onViewProfile
               // на секунду появляются два одинаковых сообщения.
               !(String(m.id||"").startsWith("tmp_")&&confirmedTempIdsRef.current.has(m.id))
             );
-            const merged=[...older,...list,...locals];
+            const liveLocals=locals.filter(m=>!freshNonces.has(m.nonce));
+            const merged=[...older,...list,...liveLocals];
             // Мгновенное восстановление при следующем заходе в этот чат
-            try{if(merged.length)_chatMsgsMemo.set(chat.id,merged.slice(-80));}catch(e){}
             merged.sort((a,b)=>{
               const ta=a.createdAt?.seconds?a.createdAt.seconds*1000:(a.unixMs||0);
               const tb=b.createdAt?.seconds?b.createdAt.seconds*1000:(b.unixMs||0);
               return ta-tb;
             });
+            if(merged.length)_chatMsgsMemo.set(chat.id,merged.slice(-80));
             return merged;
           });
         }
@@ -9029,7 +8447,8 @@ function ChatScreen({isActive=true,chat,currentUser,profile,onBack,onViewProfile
   useEffect(()=>()=>{try{clearTimeout(typingClearRef.current);clearTimeout(typingHideRef.current);updateDoc(doc(db,"chats",chat.id),{[`typing.${currentUser.uid}`]:null}).catch(()=>{});}catch(e){}},[chat.id]);
   const handleSend=async()=>{
     clearTyping();
-    const txt=(inputRef.current?.value||"").trim()||inputText.trim();
+    if(composingRef.current)return;
+    const txt=(inputRef.current?.value??inputText).trim();
     if(!txt)return;
     haptic(12);
 
@@ -9039,28 +8458,34 @@ function ChatScreen({isActive=true,chat,currentUser,profile,onBack,onViewProfile
     }
     setInputText("");setHasText(false);
 
-    // ── Режим редактирования ─────────────────────────────────────────────
-    if(editMsg){
-      try{
-        await updateDoc(doc(db,"chats",chat.id,"messages",editMsg.id),{text:txt,edited:true});
-        updateMsgText(editMsg.id,chat.id,txt);
-        setMsgs(prev=>prev.map(m=>m.id===editMsg.id?{...m,text:txt,edited:true}:m));
-      }catch(e){console.error("Edit error:",e);}
-      setEditMsg(null);
-      return;
+    const editing=editMsg;
+    const reply=replyTo;
+    try{
+      if(editing){
+        await updateDoc(doc(db,"chats",chat.id,"messages",editing.id),{text:txt,edited:true});
+        updateMsgText(editing.id,chat.id,txt);
+        setMsgs(prev=>prev.map(m=>m.id===editing.id?{...m,text:txt,edited:true}:m));
+        setEditMsg(null);
+        if(!inputRef.current?.value)setComposerText(editDraftRef.current);
+        editDraftRef.current="";
+      }else{
+        const sent=await sendMsg({type:"text",text:txt});
+        if(!sent)throw new Error("send failed");
+        playSound("sent");
+      }
+    }catch(error){
+      if(!inputRef.current?.value){setComposerText(txt);if(editing)setEditMsg(editing);if(reply)setReplyTo(reply);}
+      showToast?.({msg:"Не удалось отправить. Текст сохранён.",type:"err"});
     }
-
-    sendMsg({type:"text",text:txt});
-    playSound("sent");
   };
 
   // Upload file to Firebase Storage for larger files
   const handleFile=async(e)=>{
     const files=Array.from(e.target.files||[]);if(!files.length)return;
-    const MAX=2*1024*1024*1024; // 2GB
+    const MAX=50_000_000; // same limit as the media server
     setShowAttach(false);
     for(const file of files){
-    if(file.size>MAX){alert(`Файл ${file.name} слишком большой (макс 2ГБ)`);continue;}
+    if(file.size>MAX){alert(`Файл ${file.name} слишком большой (макс 50МБ)`);continue;}
 
     const isAudio=file.type.startsWith("audio/")||/\.(mp3|m4a|aac|wav|ogg|flac|opus|m4b|wma|aiff|ape)$/i.test(file.name);
     const isImage=file.type.startsWith("image/");
@@ -9108,12 +8533,13 @@ function ChatScreen({isActive=true,chat,currentUser,profile,onBack,onViewProfile
 
   const handleFileWithProgress=async(e)=>{
     const files=Array.from(e.target.files||[]);
+    e.target.value="";
     if(!files.length)return;
-    const MAX=2*1024*1024*1024;
+    const MAX=50_000_000;
     setShowAttach(false);
     const replySnap=replyTo;
     for(const file of files){
-      if(file.size>MAX){alert(`Файл ${file.name} слишком большой (макс 2ГБ)`);continue;}
+      if(file.size>MAX){alert(`Файл ${file.name} слишком большой (макс 50МБ)`);continue;}
       const isAudio=file.type.startsWith("audio/")||/\.(mp3|m4a|aac|wav|ogg|flac|opus|m4b|wma|aiff|ape)$/i.test(file.name);
       const isImage=file.type.startsWith("image/");
       const isVideo=file.type.startsWith("video/");
@@ -9121,6 +8547,7 @@ function ChatScreen({isActive=true,chat,currentUser,profile,onBack,onViewProfile
       const msgType=isImage?"image":isAudio?"audio":isVideo?"video":"file";
       const localId="local_file_"+Date.now()+"_"+Math.random().toString(36).slice(2,7);
       const localUrl=URL.createObjectURL(file);
+      const audioMetadata=isAudio?await readAudioFileMetadata(file).catch(()=>({})):{};
       let videoThumb="";
       try{if(isVideo)videoThumb=await createVideoPoster(file);}catch{}
       addLocalSending({
@@ -9142,10 +8569,11 @@ function ChatScreen({isActive=true,chat,currentUser,profile,onBack,onViewProfile
       });
       try{
         const fileUrl=await serverUpload(file,pct=>updateLocalSending(localId,{_uploadPct:pct||3}));
-        const finalMsg={type:msgType,fileName:file.name,fileType:contentType,fileSize:file.size,fileUrl,...(videoThumb?{videoThumb}:{}),...(replySnap?{_replyTo:replySnap}:{} )};
+        const finalMsg={...audioMetadata,type:msgType,fileName:file.name,fileType:contentType,fileSize:file.size,fileUrl,...(videoThumb?{videoThumb}:{}),...(replySnap?{_replyTo:replySnap}:{} )};
         // Бесшовно: заглушка загрузки (блоб-URL) подменяется настоящим
         // сообщением в ОДНОМ рендере — без исчезновения и повторной анимации.
         const realId=await sendMsg({...finalMsg,_replaceLocalId:localId,_quietAnim:true,_localPreview:{fileUrl:localUrl}});
+        if(!realId)throw new Error("Не удалось отправить файл");
         if(realId){
           const offlineMsg={...finalMsg,id:realId,author:profile?.name||currentUser.displayName||"?",uid:currentUser.uid,time:timeNow(),createdAt:{seconds:Math.floor(Date.now()/1000)}};
           await OfflineStore.saveLocalFile(chat.id,offlineMsg,file);
@@ -9170,16 +8598,17 @@ function ChatScreen({isActive=true,chat,currentUser,profile,onBack,onViewProfile
   const startVoice=async()=>{
     setShowAttach(false);closeEmojiPanel();
     try{
-      const stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false,channelCount:{ideal:1},sampleRate:{ideal:48000},sampleSize:{ideal:16}}});voiceStreamRef.current=stream;
+      const stream=await recordingSessionRef.current.acquire({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false,channelCount:{ideal:1},sampleRate:{ideal:48000},sampleSize:{ideal:16}}});if(!stream)return;voiceStreamRef.current=stream;
       const voiceMime=MediaRecorder.isTypeSupported("audio/webm;codecs=opus")?"audio/webm;codecs=opus":"audio/webm";
-      const mr=new MediaRecorder(stream,{mimeType:voiceMime,audioBitsPerSecond:192000});mediaRef.current=mr;chunksRef.current=[];
-      mr.ondataavailable=e=>{if(e.data.size>0)chunksRef.current.push(e.data);};
+      const mr=new MediaRecorder(stream,{mimeType:voiceMime,audioBitsPerSecond:192000});mediaRef.current=mr;recordingSessionRef.current.attach(mr);
+      const chunks=[];const startedAt=Date.now();
+      mr.ondataavailable=e=>{if(e.data.size>0)chunks.push(e.data);};
       mr.onstop=async()=>{
         // Отпускаем микрофон с задержкой ~0.8с, чтобы хвост записи не обрезался
         setTimeout(()=>{try{stream.getTracks().forEach(t=>t.stop());}catch(e2){}if(voiceStreamRef.current===stream)voiceStreamRef.current=null;},800);
-        const blob=new Blob(chunksRef.current,{type:voiceMime});
+        const blob=new Blob(chunks,{type:voiceMime});
         const wf=Array.from({length:28},()=>Math.floor(Math.random()*22)+4);
-        const dur=`0:${String(recSec).padStart(2,"0")}`;
+        const dur=formatRecordingDuration((Date.now()-startedAt)/1000);
         const localId="local_voice_"+Date.now();
         const localUrl=URL.createObjectURL(blob);
         addLocalSending({id:localId,author:profile?.name||currentUser.displayName||"?",uid:currentUser.uid,type:"voice",duration:dur,waveform:wf,audioUrl:localUrl,time:timeNow(),createdAt:{toDate:()=>new Date(),seconds:Date.now()/1000},_pending:true,_uploading:true,_uploadPct:8});
@@ -9199,9 +8628,9 @@ function ChatScreen({isActive=true,chat,currentUser,profile,onBack,onViewProfile
       };
       mr.start(1000);setRecording(true);setRecSec(0);
       timerRef.current=setInterval(()=>setRecSec(s=>s+1),1000);
-    }catch(e){alert("Нет доступа к микрофону");}
+    }catch(e){recordingSessionRef.current.finish(true);alert("Нет доступа к микрофону");}
   };
-  const stopVoice=()=>{if(mediaRef.current?.state==="recording")mediaRef.current.stop();setRecording(false);setRecSec(0);clearInterval(timerRef.current);};
+  const stopVoice=()=>{recordingSessionRef.current.finish();setRecording(false);setRecSec(0);clearInterval(timerRef.current);};
 
   const[circleStream,setCircleStream]=useState(null);
   const[msgSearch,setMsgSearch]=useState("");
@@ -9254,10 +8683,11 @@ function ChatScreen({isActive=true,chat,currentUser,profile,onBack,onViewProfile
     setShowAttach(false);closeEmojiPanel();
     try{inputRef.current?.blur();}catch(e2){} // кружок большой — клавиатуру прячем
     try{
-      const stream=await navigator.mediaDevices.getUserMedia({
+      const stream=await recordingSessionRef.current.acquire({
         video:{facingMode:facing,width:{ideal:720},height:{ideal:720},frameRate:{ideal:30,max:30}},
         audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false,channelCount:{ideal:1},sampleRate:{ideal:48000},sampleSize:{ideal:16}}
       });
+      if(!stream)return;
       setCircleStream(stream);setFacingMode(facing);
       if(circlePreviewRef.current){
         circlePreviewRef.current.srcObject=stream;
@@ -9266,11 +8696,11 @@ function ChatScreen({isActive=true,chat,currentUser,profile,onBack,onViewProfile
       }
       const mimeType=MediaRecorder.isTypeSupported("video/webm;codecs=vp9,opus")?"video/webm;codecs=vp9,opus":MediaRecorder.isTypeSupported("video/webm;codecs=vp8,opus")?"video/webm;codecs=vp8,opus":"video/webm";
       const startedAt=Date.now();
-      const mr=new MediaRecorder(stream,{mimeType,videoBitsPerSecond:4200000,audioBitsPerSecond:192000});mediaRef.current=mr;chunksRef.current=[];
-      mr.ondataavailable=e=>{if(e.data.size>0)chunksRef.current.push(e.data);};
+      const mr=new MediaRecorder(stream,{mimeType,videoBitsPerSecond:4200000,audioBitsPerSecond:192000});mediaRef.current=mr;recordingSessionRef.current.attach(mr);const chunks=[];
+      mr.ondataavailable=e=>{if(e.data.size>0)chunks.push(e.data);};
       mr.onstop=async()=>{
         stream.getTracks().forEach(t=>t.stop());setCircleStream(null);
-        const blob=new Blob(chunksRef.current,{type:mimeType});
+        const blob=new Blob(chunks,{type:mimeType});
         const durSec=Math.max(1,Math.round((Date.now()-startedAt)/1000));
         const dur=`${Math.floor(durSec/60)}:${String(durSec%60).padStart(2,"0")}`;
         const localId="local_circle_"+Date.now();
@@ -9300,23 +8730,23 @@ function ChatScreen({isActive=true,chat,currentUser,profile,onBack,onViewProfile
       clearTimeout(circleExitTimer.current);setCircleExit(null);setCircleSnap(null);
       mr.start(1000);setRecCircle(true);setRecSec(0);
       timerRef.current=setInterval(()=>setRecSec(s=>s+1),1000);
-      setTimeout(()=>{if(mr.state==="recording")stopCircle();},120000);
-    }catch(e){alert("Нет доступа к камере: "+e.message);}
+      recordingSessionRef.current.setLimit(()=>{if(mr.state==="recording")stopCircle();},120000);
+    }catch(e){recordingSessionRef.current.finish(true);setCircleStream(null);alert("Нет доступа к камере: "+e.message);}
   };
   const stopCircle=()=>{
     if(mediaRef.current?.state==="recording"){
       snapCircle();if(navigator.vibrate)navigator.vibrate(12);
-      mediaRef.current.stop();finishCircleUi("send");
+      recordingSessionRef.current.finish();finishCircleUi("send");
     }
     setRecCircle(false);setRecSec(0);clearInterval(timerRef.current);
   };
   const cancelCircle=(animate)=>{
     if(animate!==false&&recCircle){snapCircle();finishCircleUi("cancel");}
-    if(mediaRef.current?.state==="recording"){mediaRef.current.ondataavailable=null;mediaRef.current.onstop=null;mediaRef.current.stop();}try{voiceStreamRef.current?.getTracks().forEach(t=>t.stop());}catch(e2){}voiceStreamRef.current=null;
+    recordingSessionRef.current.finish(true);try{voiceStreamRef.current?.getTracks().forEach(t=>t.stop());}catch(e2){}voiceStreamRef.current=null;
     circleStream?.getTracks().forEach(t=>t.stop());setCircleStream(null);
     setRecCircle(false);setRecSec(0);clearInterval(timerRef.current);chunksRef.current=[];
   };
-  const flipCamera=()=>{cancelCircle(false);setTimeout(()=>startCircle(facingMode==="user"?"environment":"user"),300);};
+  const flipCamera=()=>{cancelCircle(false);clearTimeout(cameraFlipTimerRef.current);cameraFlipTimerRef.current=setTimeout(()=>startCircle(facingMode==="user"?"environment":"user"),300);};
   const startQuickRecord=()=>quickMode==="voice"?startVoice():startCircle("user");
 
   if(!chatData)return null;
@@ -9374,9 +8804,9 @@ function ChatScreen({isActive=true,chat,currentUser,profile,onBack,onViewProfile
       if(showAttach){setShowAttach(false);return true;}
       if(showEmoji){closeEmojiPanel();return true;}
       if(replyTo){setReplyTo(null);return true;}
-      if(editMsg){setEditMsg(null);setInputText("");return true;}
+      if(editMsg){cancelEdit();return true;}
       if(recording){
-        if(mediaRef.current?.state==="recording"){mediaRef.current.ondataavailable=null;mediaRef.current.onstop=null;mediaRef.current.stop();}try{voiceStreamRef.current?.getTracks().forEach(t=>t.stop());}catch(e2){}voiceStreamRef.current=null;
+        recordingSessionRef.current.finish(true);try{voiceStreamRef.current?.getTracks().forEach(t=>t.stop());}catch(e2){}voiceStreamRef.current=null;
         setRecording(false);setRecSec(0);clearInterval(timerRef.current);return true;
       }
       if(recCircle){cancelCircle();return true;}
@@ -9464,7 +8894,7 @@ function ChatScreen({isActive=true,chat,currentUser,profile,onBack,onViewProfile
             // Во время движения клавиатуры список крутится программно
             // (IME-механизм якорит низ) — пропускаем всю тяжёлую обработку,
             // она всё равно не нужна, пока пользователь не скроллит сам.
-            if(window.__rmgImeMoving||_emojiReserve)return;
+            if(window.__rmgImeMoving||imeBridge.emojiReserve)return;
             const el=e.target;
             const dist=el.scrollHeight-el.scrollTop-el.clientHeight;
             // Строгий порог "у самого низа" ≈ 80px (≈ высота 1 сообщения).
@@ -9601,7 +9031,7 @@ function ChatScreen({isActive=true,chat,currentUser,profile,onBack,onViewProfile
                   <div style={{color:accent,fontSize:11,fontWeight:700}}>✏️ Редактирование</div>
                   <div style={{color:text2,fontSize:12,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{editMsg.text}</div>
                 </div>
-                <button onClick={()=>{setEditMsg(null);setInputText("");}} style={{background:"none",border:"none",color:text2,fontSize:18,cursor:"pointer"}}>✕</button>
+                <button aria-label="Отменить редактирование" onClick={cancelEdit} style={{background:"none",border:"none",color:text2,fontSize:18,cursor:"pointer"}}>✕</button>
               </div>
             )}
             {online&&replyTo&&<ReplyBar msg={replyTo} onCancel={()=>setReplyTo(null)}/>}
@@ -9609,9 +9039,9 @@ function ChatScreen({isActive=true,chat,currentUser,profile,onBack,onViewProfile
             {online&&recording&&(
               <div style={{display:"flex",alignItems:"center",gap:9,background:surface2,borderRadius:22,padding:"9px 14px",animation:"fadeIn 0.2s ease"}}>
                 <div style={{width:9,height:9,borderRadius:"50%",background:accent,animation:"pulse 1s infinite",flexShrink:0}}/>
-                <span style={{color:text2,fontSize:13,flex:1}}>0:{String(recSec).padStart(2,"0")}</span>
+                <span style={{color:text2,fontSize:13,flex:1}}>{formatRecordingDuration(recSec)}</span>
                 <button onMouseDown={e=>e.preventDefault()} onClick={stopVoice} style={{background:`linear-gradient(135deg,${accent},${accent2})`,border:"none",borderRadius:18,padding:"6px 14px",color:"#fff",fontSize:13,fontWeight:700,cursor:"pointer",fontFamily:"inherit"}}>✓</button>
-                <button onMouseDown={e=>e.preventDefault()} onClick={()=>{if(mediaRef.current?.state==="recording"){mediaRef.current.ondataavailable=null;mediaRef.current.onstop=null;mediaRef.current.stop();}try{voiceStreamRef.current?.getTracks().forEach(t=>t.stop());}catch(e2){}voiceStreamRef.current=null;setRecording(false);setRecSec(0);clearInterval(timerRef.current);}} style={{background:"rgba(255,255,255,0.07)",border:"none",borderRadius:18,padding:"6px 10px",color:text2,cursor:"pointer",fontFamily:"inherit"}}>✕</button>
+                <button onMouseDown={e=>e.preventDefault()} onClick={()=>{recordingSessionRef.current.finish(true);try{voiceStreamRef.current?.getTracks().forEach(t=>t.stop());}catch(e2){}voiceStreamRef.current=null;setRecording(false);setRecSec(0);clearInterval(timerRef.current);}} style={{background:"rgba(255,255,255,0.07)",border:"none",borderRadius:18,padding:"6px 10px",color:text2,cursor:"pointer",fontFamily:"inherit"}}>✕</button>
               </div>
             )}
             {(
@@ -9638,22 +9068,23 @@ function ChatScreen({isActive=true,chat,currentUser,profile,onBack,onViewProfile
                     if(v)publishTyping();else clearTyping();
                     e.target.scrollLeft=e.target.scrollWidth;
                   }}
-                  onCompositionStart={()=>setHasText(true)}
+                  onCompositionStart={()=>{composingRef.current=true;}}
                   onCompositionUpdate={e=>{
                     setHasText(true);
-                    setInputText((e.target.value||"")+(e.data||""));
+                    setInputText(e.target.value||"");
                   }}
                   onCompositionEnd={e=>{
+                    composingRef.current=false;
                     const v=e.target.value;
                     setInputText(v);
                     setHasText(v.length>0);
                     e.target.scrollLeft=e.target.scrollWidth;
                   }}
-                  onKeyDown={e=>{if(e.key==="Enter"&&!e.shiftKey&&getS("enterSend")){e.preventDefault();handleSend();}}}
+                  onKeyDown={e=>{if(e.key==="Enter"&&!e.shiftKey&&!e.nativeEvent.isComposing&&!composingRef.current&&e.keyCode!==229&&getS("enterSend")){e.preventDefault();handleSend();}}}
                   onKeyUp={e=>{
                     const v=e.target.value;
                     setHasText(v.length>0);
-                    if(v.length>0)setInputText(v);
+                    setInputText(v);
                   }}
                   placeholder="Сообщение..."
                   onClick={e=>{
@@ -9684,6 +9115,8 @@ function ChatScreen({isActive=true,chat,currentUser,profile,onBack,onViewProfile
                         onMouseUp={()=>{clearTimeout(lpVoiceRef.current);setVoiceHolding(false);}}
                         onTouchStart={e=>{e.preventDefault();quickRecordStartedRef.current=false;setVoiceHolding(true);lpVoiceRef.current=setTimeout(()=>{quickRecordStartedRef.current=true;if(navigator.vibrate)navigator.vibrate(40);startQuickRecord();setVoiceHolding(false);},400);}}
                         onTouchEnd={()=>{clearTimeout(lpVoiceRef.current);setVoiceHolding(false);}}
+                        onTouchCancel={()=>{clearTimeout(lpVoiceRef.current);setVoiceHolding(false);}}
+                        onMouseLeave={()=>{clearTimeout(lpVoiceRef.current);setVoiceHolding(false);}}
                         onClick={e=>{e.stopPropagation();if(quickRecordStartedRef.current){quickRecordStartedRef.current=false;return;}if(navigator.vibrate)navigator.vibrate(8);setQuickMode(m=>{const n=m==="voice"?"circle":"voice";try{localStorage.setItem("mrx_quick_mode",n);}catch(e){}return n;});}}
                         className="mrx-compose-button" aria-label={quickMode==="voice"?"Голосовое сообщение":"Видеосообщение"}
                         data-holding={voiceHolding}><span key={quickMode} className="mrx-quick-icon">{quickMode==="voice"?<IcMic size={18}/>:<IcCircleVid size={18}/>}</span></button>
@@ -9842,7 +9275,7 @@ function ChatScreen({isActive=true,chat,currentUser,profile,onBack,onViewProfile
           )}
         </div>
       )}
-      {ctxMsg&&<MsgContextMenu msg={ctxMsg} myUid={currentUser.uid} chatId={chat.id} onClose={()=>setCtxMsg(null)} onReply={msg=>{setReplyTo(msg);inputRef.current?.focus();}} onEdit={msg=>{setEditMsg(msg);setInputText(msg.text||"");if(inputRef.current){inputRef.current.value=msg.text||"";setTimeout(()=>{inputRef.current?.focus();try{inputRef.current.setSelectionRange((msg.text||"").length,(msg.text||"").length);}catch(e){}},120);}}} onForward={msg=>setFwdMsg(msg)} onSave={saveToFavorites}/>}
+      {ctxMsg&&<MsgContextMenu msg={ctxMsg} myUid={currentUser.uid} chatId={chat.id} onClose={()=>setCtxMsg(null)} onReply={msg=>{setReplyTo(msg);inputRef.current?.focus();}} onEdit={beginEdit} onForward={msg=>setFwdMsg(msg)} onSave={saveToFavorites}/>}
     </div>
   );
 }
@@ -10888,10 +10321,12 @@ function AppInner(){
 
     // Capacitor addListener
     let capHandle = null;
+    let presenceDisposed=false;
     try{
       const CapApp = window?.Capacitor?.Plugins?.App;
       if(CapApp?.addListener){
         CapApp.addListener("backButton", handler).then(h=>{
+          if(presenceDisposed){h.remove();return;}
           capHandle = h;
         }).catch(()=>{});
       }
@@ -10908,6 +10343,7 @@ function AppInner(){
     window.addEventListener("popstate", popHandler, false);
 
     return()=>{
+      presenceDisposed=true;
       document.removeEventListener("backbutton", handler, false);
       window.removeEventListener("popstate", popHandler, false);
       try{capHandle?.remove();}catch(e){}

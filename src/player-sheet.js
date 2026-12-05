@@ -1,8 +1,8 @@
 import { useCallback, useLayoutEffect, useRef, useState } from "react";
 
 const clamp = (value, max) => Math.min(Math.max(0, value), max);
-const OPEN_SPRING = { duration: 820, frequency: 11, damping: 0.69 };
-const SETTLE_SPRING = { duration: 580, frequency: 18, damping: 0.68 };
+const OPEN_SPRING = { duration: 480, frequency: 14, damping: 0.9 };
+const SETTLE_SPRING = { duration: 360, frequency: 18, damping: 0.86 };
 
 function smoothFade(value) {
   const progress = clamp(value, 1);
@@ -12,11 +12,10 @@ function smoothFade(value) {
 function playerFrame(offset, { top, height, miniHeight }) {
   const collapsed = clamp(offset / Math.max(1, top), 1);
   const clipped = (height - miniHeight) * collapsed;
-  const stretch = 1 + Math.max(0, -offset) / height;
   const contentOpacity = smoothFade((0.9 - collapsed) / 0.8);
   return {
     sheet: {
-      transform: `translate3d(0,${offset}px,0) scaleY(${stretch})`,
+      transform: `translate3d(0,${offset}px,0)`,
       opacity: smoothFade((1 - collapsed) / 0.24),
     },
     // Move the clip and counter-move its contents to keep the visible top fixed.
@@ -38,6 +37,8 @@ export function usePlayerSheet(anchor, onDismiss) {
   const closing = useRef(false);
   const [settled, setSettled] = useState(false);
 
+  // Read the live anchor at gesture time; ref identity intentionally stays stable.
+  // eslint-disable-next-line react-hooks/preserve-manual-memoization
   const getBounds = useCallback(() => {
     const rect = anchor.current?.getBoundingClientRect();
     const height = sheetRef.current?.clientHeight || window.innerHeight;
@@ -48,6 +49,7 @@ export function usePlayerSheet(anchor, onDismiss) {
   }, [anchor]);
 
   const apply = useCallback((offset, bounds) => {
+    if(!sheetRef.current||!windowRef.current||!surfaceRef.current||!contentRef.current||!previewRef.current)return;
     const frame = playerFrame(offset, bounds);
     Object.assign(sheetRef.current.style, frame.sheet);
     sheetRef.current.style.transform = offset ? frame.sheet.transform : "none";
@@ -60,6 +62,7 @@ export function usePlayerSheet(anchor, onDismiss) {
   const animate = useCallback((from, to, bounds, velocity, finished, spring = SETTLE_SPRING) => {
     active.current.forEach(animation => animation.cancel());
     const sheet = sheetRef.current;
+    if(!sheet)return;
     if (!sheet.animate || matchMedia("(prefers-reduced-motion: reduce)").matches || Math.abs(to - from) < 1) {
       apply(to, bounds);
       finished();

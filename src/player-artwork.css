@@ -1,0 +1,18 @@
+.mrx-player-artwork-wrap{display:flex;justify-content:center;padding:20px 28px 26px}
+.mrx-track-artwork{width:min(320px,76vw);aspect-ratio:1;position:relative;isolation:isolate;overflow:hidden;border-radius:24px;flex-shrink:0;background:linear-gradient(145deg,hsl(var(--art-hue) 35% 25%),hsl(var(--art-hue) 32% 9%));box-shadow:0 16px 42px #0004,inset 0 0 0 1px #ffffff12}
+.mrx-track-artwork>img{width:100%;height:100%;object-fit:cover;display:block}
+.mrx-record-halo{position:absolute;inset:-20%;background:radial-gradient(ellipse at 65% 20%,hsl(var(--art-hue) 70% 65% / .35),transparent 55%)}
+.mrx-record{position:absolute;width:76%;aspect-ratio:1;left:12%;top:7%;border-radius:50%;background:repeating-radial-gradient(circle,#111 0 2px,#262626 3px,#151515 4px);box-shadow:0 10px 25px #0008,inset 0 0 0 2px #ffffff18;animation:mrx-record-turn 28s linear infinite;animation-play-state:paused}
+.mrx-record-label{position:absolute;inset:32%;border-radius:50%;background:linear-gradient(135deg,hsl(var(--art-hue) 50% 65%),hsl(var(--art-hue) 40% 35%));display:grid;place-items:center;color:#fff;font-size:13px;font-weight:800;letter-spacing:3px}
+.mrx-record-label i{position:absolute;width:9px;height:9px;border-radius:50%;background:#171717;top:60%;box-shadow:0 0 0 2px #ffffff25}
+.mrx-record-label span{margin-top:-12px}
+.mrx-artwork-caption{position:absolute;bottom:46px;left:24px;right:24px;color:#ffffffe6;font-size:13px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;text-align:center;letter-spacing:.2px}
+.mrx-artwork-bars{position:absolute;bottom:13px;left:50%;transform:translateX(-50%);display:flex;gap:3px;align-items:center;height:24px;padding:0 10px;opacity:.65;pointer-events:none}
+.mrx-artwork-bars i{width:3px;height:var(--bar-height);border-radius:3px;background:#fff;transform:scaleY(.2);animation:mrx-art-bar 1.5s ease-in-out infinite alternate;animation-play-state:paused;transform-origin:center}
+.mrx-track-artwork[data-cover=true] .mrx-artwork-bars{background:#0005;border-radius:20px;backdrop-filter:blur(8px);bottom:14px}
+.mrx-track-artwork[data-playing=true] .mrx-record,.mrx-track-artwork[data-playing=true] .mrx-artwork-bars i{animation-play-state:running}
+.mrx-audio-quality{padding:0 24px 20px;display:flex;gap:6px 10px;flex-wrap:wrap;font-size:10px;letter-spacing:.25px}
+.mrx-audio-quality span{border:1px solid currentColor;border-radius:6px;padding:4px 6px;opacity:.7}
+@keyframes mrx-record-turn{to{transform:rotate(360deg)}}
+@keyframes mrx-art-bar{from{transform:scaleY(.2)}to{transform:scaleY(.8)}}
+@media(prefers-reduced-motion:reduce){.mrx-record,.mrx-artwork-bars i{animation:none!important}.mrx-artwork-bars i{transform:scaleY(.35)}}
